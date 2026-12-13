@@ -42,6 +42,7 @@ devices:
 - modbus:
     url: plc1.acme.org:502     # device url (mandatory)
     timeout: 10                # communication timeout (s) (optional, default: 10)
+    request_timeout: 40        # overall deadline including queue, retries and cleanup (s)
     connection_time: 0.1       # delay after connection (s) (optional, default: 0)
   listen:
     bind: 0:9000               # listening address (mandatory)
@@ -99,7 +100,12 @@ devices:
 The above forwards requests to unit ID 1 to your modbus-proxy server to unit ID 0 on the
 actual modbus server.
 
-Note that **the reverse also applies**: if you forward unit ID 1 to unit ID 0, **all** responses coming from unit 0 will look as if they are coming from 1, so this may pose problems if you want to use unit ID 0 for some clients and unit ID 1 for others (use unit ID 1 for all in that case).
+Replies are checked against the transaction, forwarded unit and function.
+Each client receives its original unit number. Only reads (functions 1–4)
+are retried, at most once. A lost write response leaves delivery uncertain.
+The default request deadline is four times the operation timeout plus twice
+the connection delay. A timeout closes the client session. Set the deadline
+below the client's own timeout.
 
 ## Running the examples
 

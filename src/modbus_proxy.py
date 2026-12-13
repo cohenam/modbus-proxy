@@ -8,6 +8,7 @@
 
 import asyncio
 import pathlib
+import signal
 import argparse
 import warnings
 import contextlib
@@ -73,7 +74,7 @@ class Connection:
         self.log.info("closing connection...")
         try:
             writer.close()
-            # Unsent data to a peer that stopped reading keeps wait_closed() pending, and
+            # A stalled peer can keep wait_closed() pending, and
             # with it the caller and the lock it holds. Every wait_closed() on a writer
             # awaits one shared future, so the deadline must not cancel the waiter
             # (asyncio.wait_for would): that would cancel an overlapping close() too.
@@ -127,6 +128,8 @@ class Connection:
         # TODO: Handle Modbus RTU and ASCII
         header = await self.reader.readexactly(6)
         size = int.from_bytes(header[4:], "big")
+        if header[2:4] != bytes(2) or not 2 <= size <= 254:
+            raise ValueError("invalid Modbus TCP header")
         reply = header + await self.reader.readexactly(size)
         self.log.debug("received %r", reply)
         return reply
@@ -148,8 +151,8 @@ class Connection:
 class Client(Connection):
     def __init__(self, reader, writer):
         peer = writer.get_extra_info("peername")
-        super().__init__(f"Client({peer[0]}:{peer[1]})", reader, writer)
-        self.log.info("new client connection")
+        super().__init__("Client", reader, writer)
+        self.log.info("new client connection from %s", peer)
 
 
 class ModBus(Connection):
@@ -162,10 +165,15 @@ class ModBus(Connection):
         self.port = 502 if bind.port is None else bind.port
         self.modbus_host = url.hostname
         self.modbus_port = url.port
-        self.timeout = modbus.get("timeout", None)
+        self.timeout = modbus.get("timeout", 10)
         self.connection_time = modbus.get("connection_time", 0)
         self.unit_id_remapping = config.get("unit_id_remapping") or {}
+        self.request_timeout = modbus.get(
+            "request_timeout", 4 * self.timeout + 2 * self.connection_time
+        )
         self.server = None
+        self.clients = {}
+        self.stopped = asyncio.Event()
         self.lock = asyncio.Lock()
 
     @property
@@ -182,46 +190,79 @@ class ModBus(Connection):
 
     async def connect(self):
         if not self.opened:
+            await self.close()
             await asyncio.wait_for(self.open(), self.timeout)
             if self.connection_time > 0:
                 self.log.info("delay after connect: %s", self.connection_time)
                 await asyncio.sleep(self.connection_time)
 
     async def write_read(self, data, attempts=2):
+        # The caller's deadline includes time queued behind other clients.
+        try:
+            return await asyncio.wait_for(
+                self._exchange(data, attempts), self.request_timeout
+            )
+        except asyncio.TimeoutError:
+            self.log.warning("request deadline exceeded")
+
+    async def _exchange(self, data, attempts):
+        # Losing the reply to a write does not mean the write failed.
+        if data[7] not in (1, 2, 3, 4):
+            attempts = 1
         async with self.lock:
-            for i in range(attempts):
-                try:
-                    await self.connect()
-                    coro = self._write_read(data)
-                    return await asyncio.wait_for(coro, self.timeout)
-                except Exception as error:
-                    self.log.error(
-                        "write_read error [%s/%s]: %r", i + 1, attempts, error
-                    )
-                    await self.close()
+            try:
+                for i in range(attempts):
+                    try:
+                        await self.connect()
+                        return await asyncio.wait_for(
+                            self._write_read(data), self.timeout
+                        )
+                    except Exception as error:
+                        self.log.error(
+                            "write_read error [%s/%s]: %r", i + 1, attempts, error
+                        )
+                        await self.close()
+            except asyncio.CancelledError:
+                # Never reuse a stream with an outstanding reply.
+                if self.writer is not None:
+                    self._abort(self.writer)
+                    self.reader = self.writer = None
+                raise
 
     async def _write_read(self, data):
         await self._write(data)
-        return await self._read()
+        reply = await self._read()
+        function = data[7]
+        if reply[:2] != data[:2] or reply[6] != data[6]:
+            raise ValueError("transaction or unit mismatch")
+        if reply[7] == (function | 0x80):
+            if len(reply) != 9:
+                raise ValueError("invalid exception response")
+        elif reply[7] != function:
+            raise ValueError("function mismatch")
+        elif function in (1, 2, 3, 4):
+            quantity = int.from_bytes(data[10:12], "big")
+            size = (quantity + 7) // 8 if function <= 2 else 2 * quantity
+            if len(reply) != 9 + size or reply[8] != size:
+                raise ValueError("read length mismatch")
+        return reply
 
     def _transform_request(self, request):
         uid = request[6]
-        new_uid = self.unit_id_remapping.setdefault(uid, uid)
+        new_uid = self.unit_id_remapping.get(uid, uid)
         if uid != new_uid:
             request = bytearray(request)
             request[6] = new_uid
             self.log.debug("remapping unit ID %s to %s in request", uid, new_uid)
         return request
 
-    def _transform_reply(self, reply):
-        uid = reply[6]
-        inverse_unit_id_map = {v: k for k, v in self.unit_id_remapping.items()}
-        new_uid = inverse_unit_id_map.setdefault(uid, uid)
-        if uid != new_uid:
-            reply = bytearray(reply)
-            reply[6] = new_uid
-            self.log.debug("remapping unit ID %s to %s in reply", uid, new_uid)
-        return reply
+    def _accept(self, reader, writer):
+        if self.stopped.is_set():
+            writer.close()
+            return
+        task = asyncio.create_task(self.handle_client(reader, writer))
+        self.clients[task] = writer
+        task.add_done_callback(self.clients.pop)
 
     async def handle_client(self, reader, writer):
         async with Client(reader, writer) as client:
@@ -229,30 +270,46 @@ class ModBus(Connection):
                 request = await client.read()
                 if not request:
                     break
+                if request[7] in (1, 2, 3, 4) and len(request) != 12:
+                    break
                 reply = await self.write_read(self._transform_request(request))
                 if not reply:
                     break
-                result = await client.write(self._transform_reply(reply))
+                # Reverse mapping is ambiguous when two clients share a unit.
+                if reply[6] != request[6]:
+                    reply = reply[:6] + request[6:7] + reply[7:]
+                result = await client.write(reply)
                 if not result:
                     break
 
     async def start(self):
         self.server = await asyncio.start_server(
-            self.handle_client, self.host, self.port, start_serving=True
+            self._accept, self.host, self.port, start_serving=True
         )
 
+    async def __aexit__(self, exc_type, exc_value, tb):
+        await self.stop()
+
     async def stop(self):
+        self.stopped.set()
         if self.server is not None:
             self.server.close()
-            await self.server.wait_closed()
+            tasks = list(self.clients)
+            for task in tasks:
+                self.clients[task].close()
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(self.server.wait_closed(), CLOSE_TIMEOUT)
+            except asyncio.TimeoutError:
+                self.log.warning("listener shutdown timed out")
         await self.close()
 
     async def serve_forever(self):
         if self.server is None:
             await self.start()
-        async with self.server:
-            self.log.info("Ready to accept requests on %s:%d", self.host, self.port)
-            await self.server.serve_forever()
+        self.log.info("Ready to accept requests on %s:%d", self.host, self.port)
+        await self.stopped.wait()
 
 
 def load_config(file_name):
@@ -370,9 +427,20 @@ async def run(args=None, ready=None):
     await run_bridges(bridges, ready=ready)
 
 
+async def _main():
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    with contextlib.suppress(NotImplementedError):
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await run()
+    except asyncio.CancelledError:
+        log.info("stopping")
+
+
 def main():
     try:
-        asyncio.run(run())
+        asyncio.run(_main())
     except KeyboardInterrupt:
         log.warning("Ctrl-C pressed. Bailing out!")
 
