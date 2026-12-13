@@ -1,5 +1,11 @@
 ## History
 
+### Unreleased
+
+* Treat null timeout settings as omitted and report unexpected client handler
+  errors. Cover request validation, retry rules, deadlines and shutdown on
+  Python 3.9 through 3.14.
+
 ### 0.6.1 (2021-09-29)
 
 * Change default command line `--modbus-connection-time` from 0.1 to 0
