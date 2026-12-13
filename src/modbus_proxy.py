@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 __version__ = "0.8.0"
 
 CLOSE_TIMEOUT = 2.0
+DEFAULT_TIMEOUT = 10
 
 
 DEFAULT_LOG_CONFIG = {
@@ -165,12 +166,14 @@ class ModBus(Connection):
         self.port = 502 if bind.port is None else bind.port
         self.modbus_host = url.hostname
         self.modbus_port = url.port
-        self.timeout = modbus.get("timeout", 10)
-        self.connection_time = modbus.get("connection_time", 0)
+        self.timeout = modbus.get("timeout")
+        if self.timeout is None:
+            self.timeout = DEFAULT_TIMEOUT
+        self.connection_time = modbus.get("connection_time") or 0
         self.unit_id_remapping = config.get("unit_id_remapping") or {}
-        self.request_timeout = modbus.get(
-            "request_timeout", 4 * self.timeout + 2 * self.connection_time
-        )
+        self.request_timeout = modbus.get("request_timeout")
+        if self.request_timeout is None:
+            self.request_timeout = 4 * self.timeout + 2 * self.connection_time
         self.server = None
         self.clients = {}
         self.stopped = asyncio.Event()
@@ -262,7 +265,12 @@ class ModBus(Connection):
             return
         task = asyncio.create_task(self.handle_client(reader, writer))
         self.clients[task] = writer
-        task.add_done_callback(self.clients.pop)
+        task.add_done_callback(self._client_done)
+
+    def _client_done(self, task):
+        self.clients.pop(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.log.error("client handler failed", exc_info=error)
 
     async def handle_client(self, reader, writer):
         async with Client(reader, writer) as client:
@@ -368,7 +376,7 @@ def parse_args(args=None):
     parser.add_argument(
         "--timeout",
         type=float,
-        default=10,
+        default=DEFAULT_TIMEOUT,
         help="modbus connection and request timeout in seconds",
     )
     options = parser.parse_args(args=args)

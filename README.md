@@ -105,7 +105,9 @@ Each client receives its original unit number. Only reads (functions 1–4)
 are retried, at most once. A lost write response leaves delivery uncertain.
 The default request deadline is four times the operation timeout plus twice
 the connection delay. A timeout closes the client session. Set the deadline
-below the client's own timeout.
+below the client's own timeout. A null timing field uses the same default as
+an omitted field. The operation timeout defaults to 10 seconds and the
+connection delay defaults to zero.
 
 ## Running the examples
 
