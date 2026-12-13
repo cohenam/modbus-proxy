@@ -2,6 +2,9 @@
 
 ### Unreleased
 
+* Use Python 3.15 Alpine in the container and test on Python 3.9 through
+  3.15. Refresh the build, runtime and test dependency floors.
+
 * Treat null timeout settings as omitted and report unexpected client handler
   errors. Cover request validation, retry rules, deadlines and shutdown on
   Python 3.9 through 3.14.
