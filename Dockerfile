@@ -1,9 +1,9 @@
-FROM python:3.14-alpine
+FROM python:3.15-alpine
 
-COPY . /src
+COPY setup.py setup.cfg pyproject.toml requirements_dev.txt README.md HISTORY.md LICENSE /src/
+COPY src/modbus_proxy.py /src/src/
 
-# install dependencies to the local user directory
-RUN pip --disable-pip-version-check --no-input --no-cache-dir --timeout 3 install src/[yaml] && \
+RUN python -m pip --disable-pip-version-check --no-input --no-cache-dir install "/src[yaml]" && \
     rm /src -r
 
 ENTRYPOINT ["modbus-proxy"]

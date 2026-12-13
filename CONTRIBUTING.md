@@ -57,7 +57,7 @@ Ready to contribute? Here's how to set up `modbus_proxy` for local development.
     ```
     $ mkvirtualenv modbus_proxy
     $ cd modbus_proxy/
-    $ python setup.py develop
+    $ python -m pip install -e ".[test]"
     ```
 4. Create a branch for local development:
     ```
@@ -68,11 +68,11 @@ Ready to contribute? Here's how to set up `modbus_proxy` for local development.
 5. When you're done making changes, check that your changes pass flake8 and the
    tests, including testing other Python versions with tox:
     ```
-    $ flake8 modbus_proxy tests
-    $ python setup.py test or pytest
-    $ tox
+    $ python -m flake8 src tests
+    $ python -m pytest
+    $ python -m tox
     ```
-   To get flake8 and tox, just pip install them into your virtualenv.
+   The test extra includes flake8 and tox.
 
 6. Commit your changes and push your branch to GitHub:
     ```
@@ -91,7 +91,7 @@ Before you submit a pull request, check that it meets these guidelines:
 2. If the pull request adds functionality, the docs should be updated. Put
    your new functionality into a function with a docstring, and add the
    feature to the list in README.rst.
-3. Check Python 3.9 through 3.14 with the environments in `tox.ini`. The
+3. Check Python 3.9 through 3.15 with the environments in `tox.ini`. The
    GitHub Actions workflow uses the same versions.
 
 ## Tips
